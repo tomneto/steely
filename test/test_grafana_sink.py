@@ -170,6 +170,80 @@ def test_loki_global_integration():
 
 
 # ---------------------------------------------------------------------------
+# Structured metadata — what carries file:line to the alert hub
+# ---------------------------------------------------------------------------
+
+def test_loki_fields_travel_as_structured_metadata():
+    server, port = _start_mock_server()
+    sink = GrafanaSink(url=f"http://127.0.0.1:{port}", protocol="loki",
+                       batch_size=1, flush_interval=60.0)
+
+    sink(**_entry(level="ERROR"),
+         fields={"frames": ["api/routes/users.py:88"], "exc_type": "RuntimeError"})
+    _wait_for_requests()
+    sink.close()
+    server.shutdown()
+
+    with _received_lock:
+        value = _received[0]["streams"][0]["values"][0]
+
+    # [ts, line, metadata] — the third element is Loki's structured metadata.
+    assert len(value) == 3
+    meta = value[2]
+    assert meta["exc_type"] == "RuntimeError"
+    assert json.loads(meta["frames"]) == ["api/routes/users.py:88"]
+
+
+def test_loki_entry_without_fields_keeps_the_two_element_shape():
+    server, port = _start_mock_server()
+    sink = GrafanaSink(url=f"http://127.0.0.1:{port}", protocol="loki",
+                       batch_size=1, flush_interval=60.0)
+
+    sink(**_entry())
+    _wait_for_requests()
+    sink.close()
+    server.shutdown()
+
+    with _received_lock:
+        assert len(_received[0]["streams"][0]["values"][0]) == 2
+
+
+def test_error_inside_except_block_ships_its_frames():
+    """The shape in the wild: logger.error(str(exc)) with nobody passing the
+    exception along. The frames must still reach the wire."""
+    server, port = _start_mock_server()
+    sink = Logger.set_global_grafana(
+        url=f"http://127.0.0.1:{port}",
+        labels={"app": "steely-test"},
+        protocol="loki",
+        batch_size=1,
+        flush_interval=60.0,
+    )
+    logger = Logger("frames-test")
+    try:
+        raise RuntimeError("explodiu")
+    except RuntimeError as exc:
+        logger.error(str(exc))
+
+    _wait_for_requests()
+    sink.close()
+    server.shutdown()
+    Logger._global_grafana = None
+
+    with _received_lock:
+        value = _received[0]["streams"][0]["values"][0]
+
+    assert len(value) == 3
+    frames = json.loads(value[2]["frames"])
+    assert frames, "no frame survived filtering"
+    # "test/test_grafana_sink.py:123" — relative to the repo, with the line.
+    innermost = frames[-1]
+    assert innermost.startswith("test/test_grafana_sink.py:")
+    assert innermost.rsplit(":", 1)[1].isdigit()
+    assert value[2]["exc_type"] == "RuntimeError"
+
+
+# ---------------------------------------------------------------------------
 # OTLP protocol tests
 # ---------------------------------------------------------------------------
 

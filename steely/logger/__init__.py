@@ -68,6 +68,7 @@ from functools import wraps
 from typing import Literal
 
 from steely.design import UnicodeColors
+from steely.logger._frames import exception_fields
 
 __all__ = ["Logger", "log", "relative", "Level"]
 
@@ -130,6 +131,10 @@ _LEVEL_NUMERIC = {
     "ERROR": 40, "FAULT": 40, "FAIL": 40,
     "CRITICAL": 50, "FATAL": 50,
 }
+
+# Levels that mean "the application failed", and the only ones worth paying
+# sys.exc_info() for. Same set the alert hub treats as an error on its side.
+_EXCEPTION_LEVELS = frozenset({"ERROR", "FAULT", "FAIL", "CRITICAL", "FATAL"})
 
 # Color mapping for log levels (optimization)
 _TIMESTAMP_FORMAT = '%d-%m-%Y %H:%M:%S'
@@ -377,6 +382,7 @@ class Logger:
         supress: bool = False,
         debug: bool = True,
         self_debug: bool = True,
+        fields: dict = None,
         **kwargs,
     ):
         """
@@ -405,6 +411,10 @@ class Logger:
             Force output regardless of suppress. Default is True.
         self_debug : bool, optional
             The logger instance's debug setting. Default is True.
+        fields : dict, optional
+            Structured metadata forwarded to the callback and the Grafana
+            sink *beside* the line, never rendered into it. When None and the
+            level is an error level, it is captured from the live exception.
         **kwargs
             Additional tags to include in this message.
 
@@ -483,6 +493,23 @@ class Logger:
         # Use dictionary lookup for color (optimization #2)
         correspondent_clr = _COLOR_MAP.get(level, UnicodeColors.reset)
 
+        # Structured metadata travels BESIDE the line, not inside it. The
+        # consumer is the alert hub, which needs file:line to point at the bug
+        # in a checkout of the repository; a formatted traceback in the text
+        # loses the line numbers on the way through the fingerprint.
+        #
+        # It is captured here, and not only at the call site, because the shape
+        # in the wild is ``logger.error(str(exc))`` inside an ``except`` block:
+        # there is a live exception and nobody hands it over. sys.exc_info() is
+        # only consulted for an error level — outside one there is usually no
+        # exception and the call would be pure overhead on the hot path.
+        if fields is None and level in _EXCEPTION_LEVELS:
+            fields = exception_fields() or None
+
+        grafana_kwargs = {**self.kwargs, **kwargs}
+        if fields:
+            grafana_kwargs["fields"] = fields
+
         # Everything below has side effects (file handle, stdout, sinks) and is
         # serialized so concurrent threads emit whole lines, not interleaved ones.
         with self._lock:
@@ -512,6 +539,10 @@ class Logger:
                     self.clean = True
 
             if self.callback is not None:
+                # Deliberately WITHOUT fields: this callback is user-supplied
+                # and may not accept an argument it has never seen, and a
+                # TypeError raised here would take down the log call that is
+                # already reporting a failure.
                 self.callback(
                     level=level,
                     message=message,
@@ -530,7 +561,7 @@ class Logger:
                     owner=owner,
                     timestamp=timestamp,
                     content=content,
-                    **{**self.kwargs, **kwargs},
+                    **grafana_kwargs,
                 )
 
         return content

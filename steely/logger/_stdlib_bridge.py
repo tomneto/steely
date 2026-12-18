@@ -8,6 +8,8 @@ import logging
 import threading
 import traceback
 
+from steely.logger._frames import exception_fields
+
 # ---------------------------------------------------------------------------
 # Concurrency
 # ---------------------------------------------------------------------------
@@ -122,9 +124,14 @@ class StdlibInterceptHandler(logging.Handler):
             message = record.msg
 
         # 4. Append traceback when exc_info is present
+        fields = None
         if record.exc_info and record.exc_info[0] is not None:
             tb_text = "".join(traceback.format_exception(*record.exc_info))
             message = f"{message}\n{tb_text}"
+            # The formatted text is for a human reading the line; the fields
+            # are for the alert hub, which needs file:line relative to the
+            # repository and cannot get that back out of the text.
+            fields = exception_fields(record.exc_info) or None
 
         # 5. Dispatch through Steely's named-logger registry
         steely_logger = Logger.getLogger(owner)
@@ -132,6 +139,7 @@ class StdlibInterceptHandler(logging.Handler):
             steely_level,
             message,
             app_name=self._app_name,
+            fields=fields,
         )
 
 

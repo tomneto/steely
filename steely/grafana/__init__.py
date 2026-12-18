@@ -51,6 +51,26 @@ _SENTINEL = object()  # signals the worker thread to stop
 # Upper bound for the Loki stream-label cache (see GrafanaSink._send_loki).
 _MAX_STREAM_CACHE = 512
 
+def _encode_fields(fields: Optional[dict]) -> dict:
+    """Flatten structured fields into the string->string shape both wires want.
+
+    Loki's structured metadata and OTLP's attributes are both string-valued,
+    so a list (``frames``) travels as compact JSON and is decoded on the other
+    side. Encoding here, once per entry, keeps the send path free of it.
+    """
+    if not fields:
+        return {}
+    encoded = {}
+    for key, value in fields.items():
+        if value is None or value == "" or value == []:
+            continue
+        if isinstance(value, (list, tuple, dict)):
+            encoded[str(key)] = json.dumps(value, ensure_ascii=False)
+        else:
+            encoded[str(key)] = str(value)
+    return encoded
+
+
 _SEVERITY = {
     "INFO":        ("INFO",  9),
     "START":       ("INFO",  9),
@@ -162,6 +182,7 @@ class GrafanaSink:
         owner: str,
         timestamp: str,
         content: str,
+        fields: Optional[dict] = None,
         **kwargs,
     ):
         """Enqueue a log entry. Called by Logger.log() — never blocks."""
@@ -179,6 +200,7 @@ class GrafanaSink:
             "level": level,
             "owner": owner,
             "app": app_name or "",
+            "meta": _encode_fields(fields),
         }
         try:
             self._queue.put_nowait(entry)
@@ -277,7 +299,15 @@ class GrafanaSink:
             key, stream_labels = cached
             if key not in streams:
                 streams[key] = {"stream": stream_labels, "values": []}
-            streams[key]["values"].append([entry["ts_ns"], entry["line"]])
+            value = [entry["ts_ns"], entry["line"]]
+            meta = entry.get("meta")
+            if meta:
+                # Loki's structured metadata: the optional third element of a
+                # value tuple. It rides with the line instead of becoming a
+                # label because labels are indexed and a path or a commit sha
+                # would explode stream cardinality.
+                value.append(meta)
+            streams[key]["values"].append(value)
 
         payload = json.dumps({"streams": list(streams.values())}).encode("utf-8")
         self._http_post(payload)
@@ -295,6 +325,8 @@ class GrafanaSink:
             attrs = [{"key": "owner", "value": {"stringValue": entry["owner"]}}]
             if entry["app"]:
                 attrs.append({"key": "app", "value": {"stringValue": entry["app"]}})
+            for key, value in (entry.get("meta") or {}).items():
+                attrs.append({"key": key, "value": {"stringValue": value}})
 
             log_records.append({
                 "timeUnixNano": entry["ts_ns"],
